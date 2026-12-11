@@ -30,7 +30,9 @@ class MemoraClient:
 
     def _request(self, agent_name: str, path: str, *, method: str = "GET", payload: dict[str, Any] | None = None) -> Any:
         agent = agent_name.strip().lower()
-        key = self.api_key or os.getenv(f"{agent.upper()}_API_KEY")
+        # TASK-MEM-005-R1: the agent's dedicated Memora key wins over its
+        # per-agent key; MEMORA_API_KEY is never consulted.
+        key = self.api_key or os.getenv(f"{agent.upper()}_MEMORA_API_KEY") or os.getenv(f"{agent.upper()}_API_KEY")
         if not key:
             self.last_error = f"{agent.upper()}_API_KEY is not configured"
             return {"status": "error", "cloud": False, "error": self.last_error}
@@ -70,8 +72,11 @@ class MemoraClient:
 
     def record_fact(self, agent_name: str, fact_text: str, category: str = "general", importance: float = 0.8, entities=None, confidence: float = UNVERIFIED_MODEL_CONFIDENCE):
         """Stores a fact. ``confidence`` defaults to the unverified prior (was a fixed 1.0)."""
+        # TASK-MEM-008: Memora policy rejects direct SEMANTIC writes from agent
+        # identities (HTTP 403); peers store observations as EPISODIC and
+        # semantic promotion happens server-side via the evidence workflow.
         return self._request(agent_name, "/v1/memories", method="POST", payload={
-            "content_text": fact_text, "memory_type": "semantic", "source": f"agent:{agent_name.lower()}",
+            "content_text": fact_text, "memory_type": "episodic", "source": f"agent:{agent_name.lower()}",
             "confidence": confidence, "importance": importance,
             "provenance": {"category": category, "entities": entities or [agent_name.lower(), category]},
         })

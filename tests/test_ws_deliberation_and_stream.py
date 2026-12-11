@@ -187,3 +187,20 @@ def test_http_v1_stream_post(auth):
     events = [json.loads(line[len("data: "):]) for line in lines]
     assert any("token" in e for e in events)
     assert events[-1].get("done") is True
+
+
+def test_top_level_stream_emits_ordered_sse_event_ids(auth, monkeypatch):
+    from app.main import app
+    from app.providers.gateway import ModelGateway
+
+    async def mock_stream(*args, **kwargs):
+        yield "Token 1"
+        yield " Token 2"
+
+    monkeypatch.setattr(ModelGateway, "stream", mock_stream)
+    client = TestClient(app)
+    response = client.post("/stream", json={"prompt": "Stream hello"}, headers=auth)
+
+    assert response.status_code == 200
+    ids = [line for line in response.text.splitlines() if line.startswith("id: ")]
+    assert ids == ["id: 1", "id: 2", "id: 3"]

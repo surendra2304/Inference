@@ -5,7 +5,9 @@ from unittest.mock import AsyncMock
 import pytest
 from httpx import ASGITransport, AsyncClient
 
+from app.api import universal_task_routes
 from app.main import app
+from app.api.universal_task_routes import BatchTaskEnvelopeModel, TaskEnvelopeModel, TaskResultModel
 from app.providers.unified_manager import UnifiedExecutionResponse
 
 
@@ -153,3 +155,59 @@ async def test_batch_task_fail_fast_aborts_subsequent(auth_headers, monkeypatch)
     # First failed, remaining aborted
     assert any(r["status"] == "ABORTED" for r in data["results"])
     assert data["summary"]["aborted_count"] >= 1
+
+
+@pytest.mark.asyncio
+async def test_batch_summary_averages_per_task_latency_not_batch_wall_time(monkeypatch):
+    async def _execute_with_known_latency(task):
+        return TaskResultModel(
+            task_id=task.task_id,
+            status="SUCCESS",
+            execution_time_ms={"quick": 100, "slow": 300}[task.task_id],
+        )
+
+    monkeypatch.setattr(universal_task_routes, "execute_task", _execute_with_known_latency)
+    batch = BatchTaskEnvelopeModel(
+        source_agent="futuris",
+        concurrency_limit=2,
+        tasks=[
+            TaskEnvelopeModel(task_id="quick", payload={"prompt": "quick"}),
+            TaskEnvelopeModel(task_id="slow", payload={"prompt": "slow"}),
+        ],
+    )
+
+    result = await universal_task_routes.execute_task_batch(batch)
+
+    assert [task.execution_time_ms for task in result.results] == [100, 300]
+    assert result.summary["avg_task_latency_ms"] == 200
+
+
+@pytest.mark.asyncio
+async def test_batch_summary_excludes_tasks_aborted_before_execution(monkeypatch):
+    executed = []
+
+    async def _execute_with_failure(task):
+        executed.append(task.task_id)
+        return TaskResultModel(
+            task_id=task.task_id,
+            status="ERROR",
+            execution_time_ms=50,
+        )
+
+    monkeypatch.setattr(universal_task_routes, "execute_task", _execute_with_failure)
+    batch = BatchTaskEnvelopeModel(
+        source_agent="futuris",
+        concurrency_limit=1,
+        fail_fast=True,
+        tasks=[
+            TaskEnvelopeModel(task_id="failed", payload={"prompt": "fail"}),
+            TaskEnvelopeModel(task_id="aborted", payload={"prompt": "not run"}),
+        ],
+    )
+
+    result = await universal_task_routes.execute_task_batch(batch)
+
+    assert executed == ["failed"]
+    assert [task.status for task in result.results] == ["ERROR", "ABORTED"]
+    assert result.summary["aborted_count"] == 1
+    assert result.summary["avg_task_latency_ms"] == 50

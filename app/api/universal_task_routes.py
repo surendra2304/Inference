@@ -468,7 +468,11 @@ async def execute_task_batch(batch_envelope: BatchTaskEnvelopeModel) -> BatchTas
 
     summary = {
         "success_rate": round(succeeded / max(1, len(tasks)), 3),
-        "avg_task_latency_ms": round(lat / max(1, len(tasks)), 1),
+        "avg_task_latency_ms": round(
+            sum(r.execution_time_ms for r in results if r.status != "ABORTED")
+            / max(1, sum(1 for r in results if r.status != "ABORTED")),
+            1,
+        ),
         "aborted_count": sum(1 for r in results if r.status == "ABORTED"),
     }
 

@@ -14,16 +14,91 @@ except ImportError:
 
 
 
-from fastapi import APIRouter, Response, status
+import asyncio
+import time
+
+from fastapi import APIRouter, Depends, Response, status
 
 from app.agents.registry import agent_registry
 from app.config_production import production_config
+from app.core.key_pool_health import run_health_check
+from app.core.security import require_inference_api_key
 from app.monitoring import monitor
 from app.observability.prometheus import render_prometheus
 from app.optimization import concurrency_controller, telemetry_cache
 from app.version import VERSION
 
 health_router = APIRouter(tags=["Health & Monitoring"])
+
+_provider_readiness_lock = asyncio.Lock()
+_provider_readiness_cache: tuple[float, dict] | None = None
+_PROVIDER_READINESS_TTL_SECONDS = 60.0
+
+
+@health_router.get(
+    "/health/provider-readiness",
+    dependencies=[Depends(require_inference_api_key)],
+)
+async def provider_readiness():
+    """Probe configured provider keys through free metadata endpoints only.
+
+    The returned payload contains aggregate counts, never key values,
+    fingerprints, source variable names, or provider response bodies. No model
+    completion is generated. A short process-local cache bounds upstream reads
+    when several agents check readiness at once.
+    """
+    global _provider_readiness_cache
+    now = time.monotonic()
+    cached = _provider_readiness_cache
+    if cached and now - cached[0] < _PROVIDER_READINESS_TTL_SECONDS:
+        return {**cached[1], "cached": True}
+
+    async with _provider_readiness_lock:
+        now = time.monotonic()
+        cached = _provider_readiness_cache
+        if cached and now - cached[0] < _PROVIDER_READINESS_TTL_SECONDS:
+            return {**cached[1], "cached": True}
+        try:
+            report = await run_health_check(timeout=2.0, concurrency=10)
+            totals = report.totals()
+            configured = totals.get("total", 0)
+            live = totals.get("live", 0)
+            unusable = totals.get("dead", 0) + totals.get("exhausted", 0)
+            if live:
+                state = "ok"
+            elif configured and unusable == configured:
+                state = "unavailable"
+            else:
+                state = "unknown"
+            result = {
+                "state": state,
+                "evidence_class": "authenticated_provider_metadata_probes",
+                "observed_at": datetime.now(UTC).isoformat(),
+                "configured_keys": configured,
+                "live_keys": live,
+                "dead_keys": totals.get("dead", 0),
+                "exhausted_keys": totals.get("exhausted", 0),
+                "transient_keys": totals.get("transient", 0),
+                "unknown_keys": totals.get("unknown", 0),
+                "evidence": (
+                    "authenticated read-only provider metadata probes; no model completion generated"
+                ),
+            }
+        except Exception:
+            result = {
+                "state": "unknown",
+                "evidence_class": "authenticated_provider_metadata_probes",
+                "observed_at": datetime.now(UTC).isoformat(),
+                "configured_keys": 0,
+                "live_keys": 0,
+                "dead_keys": 0,
+                "exhausted_keys": 0,
+                "transient_keys": 0,
+                "unknown_keys": 0,
+                "evidence": "provider metadata probe could not complete",
+            }
+        _provider_readiness_cache = (time.monotonic(), result)
+        return {**result, "cached": False}
 
 
 
@@ -357,6 +432,12 @@ async def system_status():
 
     agents = agent_registry.list_agents()
 
+    from app.providers.gateway import (
+        LARGE_PROMPT_TOKEN_THRESHOLD,
+        routing_receipt_counts,
+        routing_receipts,
+    )
+
     return {
 
         "system": "Inference",
@@ -381,7 +462,33 @@ async def system_status():
 
         "active_specialists_count": len(agents),
 
-        "agents": [a.role for a in agents]
+        "agents": [a.role for a in agents],
+
+        "routing": {
+
+            "deadline_classes": {
+
+                "short_max_tokens": LARGE_PROMPT_TOKEN_THRESHOLD,
+
+                "large_min_tokens": LARGE_PROMPT_TOKEN_THRESHOLD + 1,
+
+                "note": (
+
+                    "Short prompts keep the tight default budget and 15 s primary slice; "
+
+                    "large prompts for Gemini route directly to the proven fallback "
+
+                    "(TASK-INF-022; INF-LLM-003)."
+
+                ),
+
+            },
+
+            "receipt_counts": routing_receipt_counts(),
+
+            "recent_receipts": routing_receipts(limit=20),
+
+        },
 
     }
 

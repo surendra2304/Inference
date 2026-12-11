@@ -16,7 +16,18 @@ def usage(response: Any) -> tuple[int, int, int]:
         return int(getattr(u, name, u.get(name, 0) if isinstance(u, dict) else 0) or 0)
 
     p, c, t = get("prompt_tokens"), get("completion_tokens"), get("total_tokens")
-    return p, c, t or p + c
+    # OpenAI-compatible providers report hidden reasoning separately from
+    # visible completion tokens. Preserve the public completion count, but
+    # include reasoning in reconstructed totals when total_tokens is absent.
+    details = getattr(u, "completion_tokens_details", None)
+    if details is None and isinstance(u, dict):
+        details = u.get("completion_tokens_details")
+    reasoning = 0
+    if isinstance(details, dict):
+        reasoning = int(details.get("reasoning_tokens", 0) or 0)
+    else:
+        reasoning = int(getattr(details, "reasoning_tokens", 0) or 0)
+    return p, c, t or p + c + reasoning
 
 
 def text(response: Any) -> str:

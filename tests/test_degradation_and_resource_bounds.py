@@ -317,7 +317,7 @@ async def test_rate_limiter_recovers_after_a_burst(monkeypatch):
     from fastapi import Response
 
     from app.middleware.rate_limiter import EnhancedRateLimiterMiddleware
-    from tests.test_client_ip_trust import PUBLIC_PEER, make_request
+    from Inference.tests.test_client_ip_trust import PUBLIC_PEER, make_request
 
     monkeypatch.setattr(settings, "APP_ENV", "production")
     monkeypatch.setattr(settings, "ALLOW_DEV_RATE_LIMIT_BYPASS", False)

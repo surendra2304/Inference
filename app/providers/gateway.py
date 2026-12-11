@@ -9,10 +9,14 @@ Features:
 """
 
 import asyncio
+import contextvars
 import math
+import os
 import threading
 import time
+from collections import deque
 from collections.abc import AsyncIterator
+from datetime import UTC, datetime
 from typing import Any
 
 from app.core.config import settings
@@ -29,7 +33,10 @@ from app.providers.errors import (
     normalize_provider_exception,
 )
 from app.providers.errors import TimeoutError as ProviderTimeoutError
+from app.providers.failover_log import failover_log
 from app.providers.health import provider_health_tracker
+from app.providers.model_servability import model_servability_tracker
+from app.providers.quota_ledger import quota_ledger
 from app.security.prompt_isolation import scrub_credentials
 from app.utils.logger import logger
 
@@ -50,10 +57,253 @@ def provider_has_credentials(prov_name: str) -> bool:
     normalized = prov_name.lower().strip()
     if normalized in KEYLESS_PROVIDERS:
         return True
+    if normalized.startswith("custom-"):
+        # TASK-IG-INF-02: an enabled custom endpoint is servable by
+        # construction — keyed endpoints were disabled at parse time
+        # when their api_key_env was unset, and keyless endpoints are
+        # an explicit operator choice (the `local` semantics). A
+        # disabled or unknown custom name is NOT servable.
+        from app.providers.custom_endpoints import custom_endpoint_by_provider
+
+        return custom_endpoint_by_provider(normalized) is not None
     try:
         return bool(settings.get_provider_keys(normalized))
     except Exception:  # noqa: BLE001 - configuration lookup must never break routing
         return False
+
+
+#: TASK-REL-047 (decided in TASK-REL-045's tuning table, INF-004 evidence):
+#: Groq's free tier caps a request at 8,000 tokens per minute, and prompts of
+#: 9,876–11,207 tokens drew deterministic HTTP 413s (≥6 in one measured hour).
+#: The chat/completions path steers long prompts away from Groq at selection
+#: time (TASK-REL-043's long-context ranking), but the unified/agent-role
+#: path had no equivalent guard, so oversized prompts reached Groq rungs
+#: directly and burned ladder time on a rung that could never answer. The
+#: guard therefore lives here, in the gateway every path traverses: above
+#: this many estimated prompt tokens, Groq rungs are skipped and the request
+#: routes to the remaining ladder. 7,000 leaves response headroom under the
+#: 8,000 cap, per the REL-045 decision.
+GROQ_PROMPT_TOKEN_LIMIT = 7000
+
+
+#: TASK-INF-021: calibrated chars-per-token for the prompt estimator.
+#: The old chars // 4 understated Gemini's counted prompt tokens by up to
+#: 54% (INF-019 prompt: 8,803 estimated vs 13,519 counted on every
+#: INF-LLM-003 trial). Measured on a 9-prompt corpus against Gemini
+#: countTokens (validated: countTokens == generate usageMetadata,
+#: 13,519), the densest shape is 2.605 chars/token, so the estimator
+#: uses 2.6 chars/token — exact integer form 5/13 — and never
+#: underestimates on the measured corpus (worst case INF-019: +0.2%).
+#: Prose-like shapes overestimate (up to +125% on repeated prose):
+#: safe direction for the Groq guard, which now admits at most 18,200
+#: chars (7,000 true tokens) with the designed 1,000-token headroom
+#: under Groq's 8,000 TPM cap. Prompts denser than 2.6 chars/token
+#: remain possible (e.g. minified/encoded blobs); the guard is a screen,
+#: not a guarantee — see
+#: docs/collaboration/TASK-INF-021-ESTIMATOR-CALIBRATION.md.
+#: v1_core_routes imports these constants so selection and the guard can
+#: never drift apart (TASK-INF-012).
+TOKEN_ESTIMATE_NUM = 5
+TOKEN_ESTIMATE_DEN = 13
+
+
+def estimate_prompt_tokens(request: ProviderRequest) -> int:
+    """Estimate a request's prompt size in tokens (calibrated, TASK-INF-021).
+
+    The estimator tracks Gemini's counted prompt tokens: total characters
+    over message contents plus the system instruction, which the provider
+    also counts against the request, at 2.6 chars/token (exact integer
+    form chars * 5 // 13). The provider adapters keep their own coarse
+    chars // 4 usage heuristic for cost accounting; only this gateway
+    estimator drives the Groq guard and the unified steering.
+    """
+    chars = len(request.system_instruction or "")
+    for msg in request.messages:
+        chars += len(msg.content or "")
+    return max(1, chars * TOKEN_ESTIMATE_NUM // TOKEN_ESTIMATE_DEN)
+
+
+def groq_prompt_over_limit(request: ProviderRequest) -> bool:
+    """Whether this prompt must not be sent to a Groq rung (TASK-REL-047)."""
+    return estimate_prompt_tokens(request) > GROQ_PROMPT_TOKEN_LIMIT
+
+
+#: Prompt-size deadline classes (TASK-INF-022). The boundary is the
+#: Groq-guard limit (7,000 calibrated tokens): the codebase's existing
+#: oversized-prompt line, and the INF-019 shape (13,543 calibrated
+#: tokens) sits well above it. "short" prompts keep the tight default
+#: budget and the 15 s primary slice; "large" prompts are the class
+#: INF-LLM-003 + TASK-INF-029 measured Gemini missing on (4/4 gateway
+#: trials cut at the slice, 14.7-15.0 s; direct completions at n=5 fresh:
+#: 5.4 s / 14.3 s / 42.0 s / 74.8 s / >150 s, median 42.0 s, p95 >=150 s;
+#: combined n=8 with INF-LLM-003: median 54.7 s, 3/8 inside 15 s), so a
+#: large Gemini primary is routed directly to the proven fallback
+#: instead of burning the primary slice on an attempt that misses.
+#: The budget itself is UNCHANGED for both classes (INF-LLM-003
+#: recommendation, confirmed by TASK-INF-029 at n=5: KEEP the deadline --
+#: no sane primary-slice deadline covers that tail).
+LARGE_PROMPT_TOKEN_THRESHOLD = GROQ_PROMPT_TOKEN_LIMIT
+
+
+def prompt_deadline_class(request: ProviderRequest) -> str:
+    """Prompt-size deadline class for a request: "short" or "large".
+
+    Classified on the calibrated token estimate (TASK-INF-021), so the
+    class a request gets is the size Gemini actually sees.
+    """
+    return "large" if estimate_prompt_tokens(request) > LARGE_PROMPT_TOKEN_THRESHOLD else "short"
+
+
+def _has_explicit_timeout(request: ProviderRequest) -> bool:
+    """Whether the caller set its own timeout (an explicit budget is honoured as given)."""
+    return "timeout" in (request.extra_params or {})
+
+
+#: Per-request routing receipts (TASK-INF-022): the last 100 gateway
+#: executions, newest last. A receipt is the audit trail for adaptive
+#: routing -- task class (capability), requested vs served
+#: provider/model, latency, deadline class, and whether the fallback
+#: ladder served the request (and whether the request went to it
+#: directly). In-memory and process-local by design: receipts describe
+#: this process's live traffic, never a persisted history; the health
+#: /status endpoint surfaces them.
+ROUTING_RECEIPT_LIMIT = 100
+_ROUTING_RECEIPTS: deque[dict[str, Any]] = deque(maxlen=ROUTING_RECEIPT_LIMIT)
+
+#: Receipt of the gateway execution running in this task, so the routing
+#: decision inside _execute_inner (direct-to-fallback) can annotate the
+#: receipt the execute() wrapper records. Context-local: concurrent
+#: executions each see their own receipt.
+_current_receipt: contextvars.ContextVar[dict[str, Any] | None] = contextvars.ContextVar(
+    "inf022_current_receipt", default=None
+)
+
+
+def record_routing_receipt(receipt: dict[str, Any]) -> None:
+    """Append a routing receipt. Recording must never break serving."""
+    try:
+        _ROUTING_RECEIPTS.append(dict(receipt))
+    except Exception:  # noqa: BLE001 - receipts are audit-only
+        pass
+
+
+def _annotate_fallback_reason(reason: str) -> None:
+    """Record why the fallback ladder was entered on the live receipt.
+
+    TASK-INF-045: every fallback must be audible. The first reason
+    wins -- it names the decision that sent the request to the ladder.
+    """
+    current = _current_receipt.get()
+    if current is not None and not current.get("fallback_reason"):
+        current["fallback_reason"] = reason
+
+
+def _primary_failure_reason(last_error: Exception | None) -> str:
+    """Stable reason code for a primary-attempt failure (TASK-INF-045)."""
+    if last_error is None:
+        return "primary_error"
+    if "Primary attempt slice" in str(last_error):
+        return "primary_slice_exhausted"
+    if isinstance(last_error, TimeoutError):
+        return "primary_timeout"
+    if isinstance(last_error, RateLimitError):
+        return "primary_rate_limited"
+    if isinstance(last_error, ProviderUnconfiguredError):
+        return "provider_unconfigured"
+    if isinstance(last_error, TemporaryUnavailableError):
+        return "primary_unavailable"
+    return "primary_error"
+
+
+def routing_receipts(limit: int = 20) -> list[dict[str, Any]]:
+    """Most recent routing receipts, newest first (up to ``limit``)."""
+    if limit <= 0:
+        return []
+    return list(reversed(list(_ROUTING_RECEIPTS)[-limit:]))
+
+
+def _record_ladder_rung_outcome(requested_model: str | None, rung_model: str | None, served: bool) -> None:
+    """Feed the model-servability tracker (TASK-REL-049) with a ladder rung's outcome.
+
+    TASK-INF-026: the route layer records only the model IT attempted, so
+    a model that fails as a fallback-ladder rung was invisible to the
+    tracker — the Gemini-rung 503s behind the 2026-11-23 synthesis
+    failures left no trace, and no quarantine could ever latch from ladder
+    traffic. A rung model that differs from the requested model is recorded
+    here (served / failed); the requested model itself is left to the route
+    layer so one execution is never counted twice. Tracking must never
+    break routing, so failures are swallowed.
+    """
+    try:
+        rung = (rung_model or "").strip().lower()
+        requested = (requested_model or "").strip().lower()
+        if not rung or rung == requested:
+            return
+        if served:
+            model_servability_tracker.record_serve(rung)
+        else:
+            model_servability_tracker.record_outcome(rung, "failed")
+    except Exception:  # noqa: BLE001 - tracking must never break routing
+        pass
+
+
+def routing_receipt_counts() -> dict[str, int]:
+    """Outcome/fallback totals over the receipts currently held."""
+    counts = {"total": 0, "success": 0, "error": 0, "fallback_used": 0, "fallback_direct": 0}
+    for receipt in _ROUTING_RECEIPTS:
+        counts["total"] += 1
+        if receipt.get("outcome") == "success":
+            counts["success"] += 1
+        elif receipt.get("outcome") == "error":
+            counts["error"] += 1
+        if receipt.get("fallback_used"):
+            counts["fallback_used"] += 1
+        if receipt.get("fallback_direct"):
+            counts["fallback_direct"] += 1
+    return counts
+
+
+def nvidia_rung_enabled() -> bool:
+    """Whether the NVIDIA rung may be attempted (TASK-REL-047).
+
+    Disabled by default: the configured NVIDIA model id returns HTTP 404
+    ("function id not found") on both fleet accounts (TASK-INF-004;
+    TASK-SEN-003 counted 62 dead-function retries), so every ladder attempt
+    on the rung burns request budget on a provider that cannot answer.
+    Re-enable only by setting INFERENCE_NVIDIA_RUNG_ENABLED=true after an
+    INF-003-W5-style metadata probe verifies a live model id. The adapter
+    code itself is untouched — this gate is configuration, not deletion.
+    """
+    return bool(settings.INFERENCE_NVIDIA_RUNG_ENABLED)
+
+
+def bytez_rung_enabled() -> bool:
+    """Whether the Bytez rung may be attempted (TASK-IG2-INF-01).
+
+    Disabled by default, on the same doctrine as the NVIDIA rung: Bytez's
+    documented $0 tier (≤7B open models, 1 concurrent request) states no
+    recurring free allowance, so its usable free volume is *unproven* until
+    the empirical probe in ``app.providers.bytez_probe`` has measured it
+    across repeated runs. Enable only by setting
+    INFERENCE_BYTEZ_RUNG_ENABLED=true after reading probe reports — and
+    even then Bytez carries no declared quota-ledger limit until an
+    operator declares one from that evidence.
+    """
+    return os.environ.get("INFERENCE_BYTEZ_RUNG_ENABLED", "").strip().lower() in ("1", "true", "yes", "on")
+
+
+def _is_empty_completion(resp: ProviderResponse) -> bool:
+    """Whether a response is a structural non-answer rather than an answer.
+
+    Adapters return ``finish_reason="empty"`` exactly when the upstream body
+    carried no candidates/choices at all (Gemini safety blocks and free-tier
+    OpenAI-compatible responses do this). That is a provider failure wearing a
+    success shape: the text is empty because nothing was generated. Treating
+    it as success stops the fallback ladder and lets the API layers present a
+    confident empty answer (TASK-INF-008 drill: /v1/friday/ask returned
+    HTTP 200, answer="", confidence 0.7, when every provider was empty).
+    """
+    return (resp.finish_reason or "").strip().lower() == "empty" and not (resp.content or "").strip()
 
 
 def _request_timeout_budget(request: ProviderRequest) -> float:
@@ -68,6 +318,39 @@ def _request_timeout_budget(request: ProviderRequest) -> float:
     if not math.isfinite(timeout) or timeout <= 0:
         raise ValueError("request timeout must be a finite positive number")
     return timeout
+
+
+def _quota_outcome(err: BaseException | None) -> str:
+    """Map a typed gateway error to a quota-ledger outcome label."""
+    if isinstance(err, RateLimitError):
+        return "rate_limited"
+    if isinstance(err, ProviderTimeoutError):
+        return "timeout"
+    if isinstance(err, TemporaryUnavailableError):
+        return "unavailable"
+    return "error"
+
+
+def _quota_record(
+    provider: str,
+    model: str | None,
+    api_key: str | None,
+    outcome: str,
+    response: ProviderResponse | None = None,
+) -> None:
+    """Best-effort free-tier quota accounting (TASK-INF-007).
+
+    Every provider attempt the gateway makes is recorded against the
+    declared free-tier limits (see app.providers.quota_ledger). Accounting
+    must never break serving, so any failure here is swallowed; the ledger
+    itself also swallows its own errors.
+    """
+    try:
+        quota_ledger.record_response(
+            provider=provider, model=model, api_key=api_key, outcome=outcome, response=response
+        )
+    except Exception:  # noqa: BLE001 - accounting must never break serving
+        pass
 
 
 class KeyPool:
@@ -212,11 +495,36 @@ class ModelGateway:
         self.key_pools: dict[str, KeyPool] = {}
         self.rate_limiters: dict[str, ProviderRateLimiter] = {}
         self.health_tracker = provider_health_tracker
+        self._apply_key_vault()
         self._initialize_pools()
+
+    def _apply_key_vault(self) -> None:
+        """Fill still-empty key fields from the encrypted vault (TASK-IG2-INF-02).
+
+        Runs before pools are built so vault-stored keys are indistinguishable
+        from environment keys downstream. Environment values always win, and
+        each vault entry fills only its own settings field, so the FRIDAY /
+        Inference / THIRD_PARTY_* pools stay separate. A vault failure must
+        never break gateway startup: it is logged (entry names only, never
+        values) and serving continues with whatever the environment provided.
+        """
+        try:
+            from app.providers.key_vault import apply_vault_to_settings
+
+            report = apply_vault_to_settings(settings)
+            if report["applied"]:
+                logger.info(
+                    "GATEWAY: Loaded %d provider key field(s) from the encrypted key vault.",
+                    len(report["applied"]),
+                )
+            for err in report["errors"]:
+                logger.warning("GATEWAY: Key vault entry '%s' could not be applied: %s", err["name"], err["error"])
+        except Exception:  # noqa: BLE001 - vault must never break gateway startup
+            logger.warning("GATEWAY: Key vault application failed; continuing with environment keys only.")
 
     def _initialize_pools(self) -> None:
         """Initialize key pools and rate limiters for all known providers."""
-        all_providers = ["gemini", "groq", "cerebras", "mistral", "openrouter", "cohere", "huggingface", "nvidia"]
+        all_providers = ["gemini", "groq", "cerebras", "mistral", "openrouter", "cohere", "huggingface", "nvidia", "bytez", "apinex"]
         if settings.LOCAL_ENABLED:
             # Self-hosted tier: keyless, unmetered, and therefore the correct final
             # rung of the fallback ladder. Registered only when enabled so that a
@@ -241,12 +549,34 @@ class ModelGateway:
                     max_concurrency=int(settings.LOCAL_MAX_CONCURRENCY),
                 )
                 continue
-            rpm = 10.0 if prov in ("gemini", "cohere") else 20.0
+            # TASK-INF-030: APInex free tier caps at 15 RPM/account — 10 stays under it.
+            rpm = 10.0 if prov in ("gemini", "cohere", "apinex") else 20.0
             self.rate_limiters[prov] = ProviderRateLimiter(prov, requests_per_second=rpm / 60.0, max_concurrency=4)
+
+        # TASK-IG-INF-02: operator-configured custom endpoints get their
+        # own pools, keyed ONLY by each endpoint's own api_key_env value —
+        # never via settings.get_provider_keys, which merges the
+        # THIRD_PARTY_* and fallback pools and would break key isolation.
+        from app.providers.custom_endpoints import enabled_custom_endpoints
+
+        for endpoint in enabled_custom_endpoints():
+            keys = [endpoint.api_key] if endpoint.api_key else []
+            self.key_pools[endpoint.provider_name] = KeyPool(endpoint.provider_name, keys)
+            self.rate_limiters[endpoint.provider_name] = ProviderRateLimiter(
+                endpoint.provider_name, requests_per_second=20.0 / 60.0, max_concurrency=4
+            )
 
     def refresh_keys(self) -> None:
         """Reload keys from environment/settings."""
         for prov, pool in self.key_pools.items():
+            if prov.startswith("custom-"):
+                # TASK-IG-INF-02: custom pools are re-resolved from the
+                # endpoint registry, never from the pooled key sets.
+                from app.providers.custom_endpoints import custom_endpoint_by_provider
+
+                endpoint = custom_endpoint_by_provider(prov)
+                pool.set_keys([endpoint.api_key] if endpoint and endpoint.api_key else [])
+                continue
             keys = settings.get_provider_keys(prov)
             pool.set_keys(keys)
 
@@ -272,7 +602,55 @@ class ModelGateway:
         4. Retries across alternate keys only for transient errors (429/503/timeout).
         5. If all keys exhausted/quarantined, routes through capability-matched fallback.
         6. Updates health metrics and records provenance.
+        7. Records a per-request routing receipt (TASK-INF-022) -- task
+           class, requested vs served provider/model, latency, deadline
+           class, fallback use -- surfaced on the /status endpoint.
         """
+        started = time.monotonic()
+        requested_provider = provider_name.lower().strip()
+        receipt: dict[str, Any] = {
+            "observed_at": datetime.now(UTC).isoformat(),
+            "capability": capability,
+            "stage": stage_name,
+            "provider_requested": requested_provider,
+            "model_requested": request.model,
+            "prompt_tokens_est": estimate_prompt_tokens(request),
+            "deadline_class": prompt_deadline_class(request),
+            "timeout_budget_s": _request_timeout_budget(request),
+            "outcome": "error",
+            "provider_served": None,
+            "model_served": None,
+            "latency_ms": None,
+            "fallback_used": False,
+            "fallback_direct": False,
+            "fallback_reason": None,
+        }
+        token = _current_receipt.set(receipt)
+        try:
+            resp = await self._execute_inner(provider_name, request, capability, stage_name)
+        except Exception as exc:
+            receipt["latency_ms"] = round((time.monotonic() - started) * 1000.0, 1)
+            receipt["error"] = f"{type(exc).__name__}: {str(exc)[:200]}"
+            record_routing_receipt(receipt)
+            raise
+        finally:
+            _current_receipt.reset(token)
+        receipt["outcome"] = "success"
+        receipt["provider_served"] = resp.provider
+        receipt["model_served"] = resp.model
+        receipt["latency_ms"] = round((time.monotonic() - started) * 1000.0, 1)
+        receipt["fallback_used"] = resp.provider != requested_provider or resp.model != request.model
+        if receipt["fallback_used"] and not receipt.get("fallback_reason"):
+            # TASK-INF-045 safety net: a served fallback with no entry
+            # annotation still names itself -- never silent.
+            receipt["fallback_reason"] = "served_by_fallback"
+        record_routing_receipt(receipt)
+        return resp
+
+    async def _execute_inner(
+        self, provider_name: str, request: ProviderRequest, capability: str = "general", stage_name: str = "general"
+    ) -> ProviderResponse:
+        """Gateway execution proper; execute() wraps this with the routing receipt (TASK-INF-022)."""
         timeout_budget = _request_timeout_budget(request)
         deadline = time.monotonic() + timeout_budget
         # Reserve the tail of the budget for the fallback ladder. Without this, a
@@ -281,7 +659,58 @@ class ModelGateway:
         # remaining, and re-raises the original error — so the ladder is unreachable
         # precisely when it is needed. The reservation is what turns "fallbacks are
         # configured" into "fallbacks actually run".
-        primary_deadline = time.monotonic() + (timeout_budget * settings.PRIMARY_ATTEMPT_FRACTION)
+        #
+        # TASK-INF-010: the fraction alone lets a HANGING primary hold the request
+        # for 0.6 x budget (36s at the 60s default) before the ladder starts —
+        # measured live 2026-11-16, when Gemini's failure mode from Server 1 was
+        # the hang (11/11 gateway attempts timed out, zero 429s, quota buckets
+        # <=10% used): a 24.3s-to-503 incident, a 43.9s repro whose journal line
+        # reads "timed out after 36.1s", and 38-67s INF-009 probe latencies. The
+        # absolute cap bounds any single primary attempt; the ladder keeps the
+        # rest of the budget either way.
+        primary_slice = min(
+            timeout_budget * settings.PRIMARY_ATTEMPT_FRACTION,
+            settings.PRIMARY_ATTEMPT_MAX_SECONDS,
+        )
+        primary_deadline = time.monotonic() + primary_slice
+
+        # TASK-IG2-INF-04: rule-based token compression (OmniRoute pattern),
+        # applied once here — the gateway every path traverses — so every rung
+        # of the ladder sends the compressed prompt. Short prompts bypass
+        # inside the compressor, and a compression failure must never break
+        # serving: any error falls back to the original request.
+        try:
+            from app.providers.token_compression import compress_provider_request
+
+            request = compress_provider_request(request)
+        except Exception:  # noqa: BLE001 - compression must never break serving
+            logger.warning("GATEWAY: Token compression failed; sending the original prompt.")
+
+        # TASK-INF-010: mark the call as gateway-governed (set after compression,
+        # which may return a copied request) so adapters skip their own pacing
+        # sleeps — under a deadline the gateway owns pacing (key quarantine +
+        # its inter-key sleep), and an adapter-level sleep is paid a second
+        # time inside every fallback rung.
+        request.deadline_monotonic = deadline
+
+        # TASK-INF-038: needle fast path (cactus-compute Needle, IG-INF-04
+        # §6) — an optional pre-routing stage for single-command requests.
+        # When enabled and a local needle engine routes the command to one
+        # of the fixed FRIDAY device-safe tools, the gateway answers with
+        # the tool call and spends no cloud round trip; anything else
+        # (disabled, multi-message, no-call, engine error) falls through
+        # to the normal ladder exactly as before. A fast-path failure must
+        # never break serving.
+        try:
+            from app.providers.needle_router import try_fast_path
+
+            fast_resp = await try_fast_path(request)
+            if fast_resp is not None:
+                return fast_resp
+        except Exception:  # noqa: BLE001 - fast path must never break serving
+            logger.warning(
+                "GATEWAY: Needle fast path failed; continuing to the provider ladder."
+            )
 
         prov_name = provider_name.lower().strip()
         if prov_name == "litellm":
@@ -293,13 +722,22 @@ class ModelGateway:
                 raise TimeoutError(f"Request deadline ({timeout_budget:.1f}s) exceeded before LiteLLM call.")
             try:
                 resp = await asyncio.wait_for(execute_via_litellm(request), timeout=remaining)
+                if _is_empty_completion(resp):
+                    raise TemporaryUnavailableError(
+                        "LiteLLM transport returned an empty completion "
+                        "(no candidates/choices in the upstream response).",
+                        provider="litellm",
+                        model=request.model,
+                    )
                 latency = time.perf_counter() - start_time
                 self.health_tracker.record_success("litellm", latency)
+                _quota_record("litellm", request.model, None, "success", resp)
                 return resp
             except Exception as exc:
                 latency = time.perf_counter() - start_time
                 typed_err = normalize_provider_exception(exc, provider="litellm", model=request.model)
                 self.health_tracker.record_failure("litellm", str(exc), latency_seconds=latency)
+                _quota_record("litellm", request.model, None, _quota_outcome(typed_err))
                 raise typed_err from exc
 
         # Air-gapped / offline mode. When LOCAL_PREFERRED is set, the self-hosted tier
@@ -316,6 +754,128 @@ class ModelGateway:
                 "GATEWAY: LOCAL_PREFERRED is enabled but the self-hosted tier failed; "
                 "falling through to cloud providers. Set LOCAL_ENABLED only when a local "
                 "server is actually running if you need a hard guarantee of no egress."
+            )
+
+        # TASK-REL-047 routing guards. Both escalate to the fallback ladder
+        # with the reason recorded, exactly like the unconfigured-provider
+        # gate below: the request is still served by the remaining rungs,
+        # and if nothing can answer, the caller receives this exact error.
+        if prov_name == "groq" and groq_prompt_over_limit(request):
+            over_limit = TemporaryUnavailableError(
+                f"Prompt estimated at {estimate_prompt_tokens(request)} tokens exceeds the "
+                f"{GROQ_PROMPT_TOKEN_LIMIT}-token Groq guard (Groq free-tier cap is 8,000 TPM); "
+                "routing away from Groq rungs for this request.",
+                provider=prov_name,
+                model=request.model,
+            )
+            logger.warning(
+                "GATEWAY: Prompt over the Groq size guard (~%d tokens > %d); "
+                "skipping the Groq primary and routing to the fallback ladder.",
+                estimate_prompt_tokens(request),
+                GROQ_PROMPT_TOKEN_LIMIT,
+            )
+            _annotate_fallback_reason("groq_prompt_over_limit")
+            return await self._execute_dynamic_fallback(
+                failed_provider=prov_name,
+                request=request,
+                capability=capability,
+                stage_name=stage_name,
+                last_error=over_limit,
+                deadline=deadline,
+                skip_local_tier=local_tier_attempted,
+            )
+
+        # TASK-INF-022: large prompts go directly to the proven fallback
+        # when Gemini is the requested primary and the caller set no
+        # explicit timeout. INF-LLM-003 + TASK-INF-029 measured this shape
+        # (13,519 Gemini tokens): the Gemini primary was cut at the 15 s
+        # slice on 4/4 gateway trials (14.7-15.0 s) and direct completions
+        # at n=5 fresh took 5.4 s / 14.3 s / 42.0 s / 74.8 s / >150 s
+        # (median 42.0 s, p95 >=150 s) -- no sane primary-slice deadline
+        # covers that tail, and the fallback ladder already serves a
+        # correct answer end-to-end (18.34 s gateway path, via OpenRouter).
+        # Attempting the primary first only burns 15.0 s of the budget on
+        # a miss. An explicit caller timeout opts out: the caller asked
+        # to wait for Gemini.
+        if (
+            prov_name == "gemini"
+            and prompt_deadline_class(request) == "large"
+            and not _has_explicit_timeout(request)
+        ):
+            direct_skip = TemporaryUnavailableError(
+                f"Prompt estimated at {estimate_prompt_tokens(request)} tokens is in the "
+                "large deadline class (over 7,000); the Gemini primary misses the 15 s "
+                "slice on this shape (INF-LLM-003 + TASK-INF-029: 4/4 gateway trials cut at the slice, 14.7-15.0 s), so "
+                "routing directly to the fallback ladder without a primary attempt.",
+                provider=prov_name,
+                model=request.model,
+            )
+            logger.warning(
+                "GATEWAY: Large prompt (~%d tokens) for Gemini; skipping the primary "
+                "attempt and routing directly to the fallback ladder (TASK-INF-022).",
+                estimate_prompt_tokens(request),
+            )
+            current = _current_receipt.get()
+            if current is not None:
+                current["fallback_direct"] = True
+                current["routing_note"] = "large prompt: Gemini primary skipped (INF-LLM-003)"
+            _annotate_fallback_reason("large_prompt_primary_skipped")
+            return await self._execute_dynamic_fallback(
+                failed_provider=prov_name,
+                request=request,
+                capability=capability,
+                stage_name=stage_name,
+                last_error=direct_skip,
+                deadline=deadline,
+                skip_local_tier=local_tier_attempted,
+            )
+
+        if prov_name == "nvidia" and not nvidia_rung_enabled():
+            rung_disabled = ProviderUnconfiguredError(
+                "Provider 'nvidia' is disabled by configuration "
+                "(INFERENCE_NVIDIA_RUNG_ENABLED is off; TASK-REL-047); skipping without an attempt.",
+                provider=prov_name,
+                model=request.model,
+            )
+            logger.warning(
+                "GATEWAY: NVIDIA rung is disabled by configuration; "
+                "escalating to the fallback ladder without an attempt."
+            )
+            _annotate_fallback_reason("provider_disabled")
+            return await self._execute_dynamic_fallback(
+                failed_provider=prov_name,
+                request=request,
+                capability=capability,
+                stage_name=stage_name,
+                last_error=rung_disabled,
+                deadline=deadline,
+                skip_local_tier=local_tier_attempted,
+            )
+
+        if prov_name == "bytez" and not bytez_rung_enabled():
+            # TASK-IG2-INF-01: Bytez's free volume is unproven until the
+            # quota probe measures it; the rung stays off by default so no
+            # fleet traffic can silently become credit-metered (paid) spend.
+            bytez_disabled = ProviderUnconfiguredError(
+                "Provider 'bytez' is disabled by configuration "
+                "(INFERENCE_BYTEZ_RUNG_ENABLED is off; TASK-IG2-INF-01 — free-tier "
+                "volume unproven, see app.providers.bytez_probe); skipping without an attempt.",
+                provider=prov_name,
+                model=request.model,
+            )
+            logger.warning(
+                "GATEWAY: Bytez rung is disabled by configuration; "
+                "escalating to the fallback ladder without an attempt."
+            )
+            _annotate_fallback_reason("provider_disabled")
+            return await self._execute_dynamic_fallback(
+                failed_provider=prov_name,
+                request=request,
+                capability=capability,
+                stage_name=stage_name,
+                last_error=bytez_disabled,
+                deadline=deadline,
+                skip_local_tier=local_tier_attempted,
             )
 
         # Pre-flight credential gate. An unconfigured provider cannot succeed, so the
@@ -337,6 +897,7 @@ class ModelGateway:
             # "no configured credential" while the local model sat idle. The ladder skips
             # unconfigured candidates itself and ends with ``raise last_error``, so when nothing
             # can answer the caller still receives this exact ProviderUnconfiguredError.
+            _annotate_fallback_reason("provider_unconfigured")
             return await self._execute_dynamic_fallback(
                 failed_provider=prov_name,
                 request=request,
@@ -384,7 +945,7 @@ class ModelGateway:
                 # The primary slice is spent. Escalate to the ladder rather than
                 # raising: the fallback budget is still intact by construction.
                 last_error = last_error or TemporaryUnavailableError(
-                    f"Primary attempt slice ({timeout_budget * settings.PRIMARY_ATTEMPT_FRACTION:.1f}s of "
+                    f"Primary attempt slice ({primary_slice:.1f}s of "
                     f"{timeout_budget:.1f}s) exhausted for provider '{prov_name}' before a call could be made.",
                     provider=prov_name,
                 )
@@ -425,7 +986,31 @@ class ModelGateway:
                     limiter.release()
 
                 latency = time.perf_counter() - start_time
+                if _is_empty_completion(resp):
+                    # A structural non-answer (no candidates/choices upstream).
+                    # Like a timeout, this is a property of the provider/model
+                    # response, not of the credential: do not quarantine the key
+                    # and do not retry the same provider — escalate to the ladder.
+                    self.health_tracker.record_failure(
+                        prov_name,
+                        "empty completion (no candidates/choices in upstream response)",
+                        is_503=True,
+                        latency_seconds=latency,
+                    )
+                    last_error = TemporaryUnavailableError(
+                        f"Provider '{prov_name}' returned an empty completion "
+                        "(no candidates/choices in the upstream response).",
+                        provider=prov_name,
+                        model=request.model,
+                    )
+                    logger.warning(
+                        "GATEWAY: Provider '%s' returned an empty completion; "
+                        "escalating to the fallback ladder instead of serving it.",
+                        prov_name,
+                    )
+                    break
                 self.health_tracker.record_success(prov_name, latency)
+                _quota_record(prov_name, request.model, current_key, "success", resp)
                 return resp
 
             except (asyncio.TimeoutError, TimeoutError) as exc:
@@ -442,6 +1027,7 @@ class ModelGateway:
                     is_503=True,
                     latency_seconds=latency,
                 )
+                _quota_record(prov_name, request.model, current_key, "timeout")
                 last_error = TimeoutError(
                     f"Request deadline exceeded for provider '{prov_name}' after {latency:.1f}s"
                 )
@@ -465,6 +1051,7 @@ class ModelGateway:
                 self.health_tracker.record_failure(
                     prov_name, err_str, is_429=is_429, is_503=is_503, latency_seconds=latency
                 )
+                _quota_record(prov_name, request.model, current_key, _quota_outcome(typed_err))
 
                 if pool and current_key and typed_err.is_retryable():
                     pool.quarantine(current_key, duration_seconds=60.0)
@@ -486,6 +1073,7 @@ class ModelGateway:
             "GATEWAY: Primary provider '%s' failed. Initiating capability fallback for '%s'.", prov_name, capability
         )
 
+        _annotate_fallback_reason(_primary_failure_reason(last_error))
         fallback_resp = await self._execute_dynamic_fallback(
             failed_provider=prov_name,
             request=request,
@@ -546,6 +1134,7 @@ class ModelGateway:
                 temperature=request.temperature,
                 max_tokens=request.max_tokens or 1024,
                 response_schema=request.response_schema,
+                deadline_monotonic=deadline,
             )
             acquire_timeout = (deadline - time.monotonic()) if deadline else remaining
             if acquire_timeout <= 0:
@@ -559,6 +1148,17 @@ class ModelGateway:
             finally:
                 local_limiter.release()
 
+            if _is_empty_completion(resp):
+                # A structural non-answer from the local tier is a tier
+                # failure like any other: return None so the caller keeps
+                # climbing (or raises its original error) instead of serving
+                # an empty "answer" from the last-resort rung.
+                self.health_tracker.record_failure(
+                    "local", "empty completion (no candidates/choices in upstream response)"
+                )
+                logger.warning("GATEWAY: Self-hosted tier returned an empty completion; treating as failure.")
+                return None
+
             if not resp.raw_response:
                 resp.raw_response = {}
             resp.raw_response["fallback_provenance"] = {
@@ -570,6 +1170,7 @@ class ModelGateway:
                 "fallback_reason": scrub_credentials(str(last_error)) if last_error else "local_preferred",
             }
             self.health_tracker.record_success("local", resp.latency_seconds)
+            _quota_record("local", local_req.model, None, "success", resp)
             logger.info(
                 "GATEWAY: Served capability '%s' from the self-hosted tier (model=%s, %.2fs).",
                 capability,
@@ -579,6 +1180,7 @@ class ModelGateway:
             return resp
         except Exception as local_exc:  # noqa: BLE001 - the tier must never abort the request
             self.health_tracker.record_failure("local", str(local_exc))
+            _quota_record("local", request.model, None, "error")
             logger.error("GATEWAY: Self-hosted tier failed: %s", str(local_exc))
             return None
 
@@ -600,6 +1202,18 @@ class ModelGateway:
         which shortens the circuit breaker for the one provider that is supposed to
         keep the system alive — and adds a second round trip for nothing.
         """
+        # TASK-IG2-INF-03: every ladder escalation is recorded in the
+        # failover log served on the admin dashboard, so "what just failed
+        # over, from where, and why" is answerable without journal archaeology.
+        # The reason is credential-scrubbed here, exactly like the fallback
+        # provenance attached to responses; the log itself never sees a key.
+        failover_log.record(
+            from_provider=failed_provider,
+            reason=scrub_credentials(str(last_error)) if last_error else "primary_exhausted",
+            model=request.model,
+            capability=capability,
+            stage_name=stage_name,
+        )
         # 1. If failed provider is NOT openrouter, use OpenRouter with dynamic capability model discovery
         remaining = (deadline - time.monotonic()) if deadline else 60.0
         if remaining <= 0:
@@ -620,6 +1234,7 @@ class ModelGateway:
         )
         if failed_provider != "openrouter" and openrouter_has_credentials:
             openrouter_key: str | None = None
+            dynamic_model: str | None = None
             openrouter_pool = self.key_pools.get("openrouter")
             try:
                 import app.providers
@@ -645,11 +1260,45 @@ class ModelGateway:
                     # Some free OpenRouter routes permit unauthenticated calls.
                     openrouter_prov = app.providers.get_provider("openrouter")
                 if hasattr(openrouter_prov, "get_best_free_model"):
-                    dynamic_model = await openrouter_prov.get_best_free_model(capability)
+                    discovery_coro = openrouter_prov.get_best_free_model(capability)
                 elif hasattr(openrouter_prov, "find_model_by_capability"):
-                    dynamic_model = await openrouter_prov.find_model_by_capability(capability)
+                    discovery_coro = openrouter_prov.find_model_by_capability(capability)
                 else:
+                    discovery_coro = None
+                if discovery_coro is None:
                     dynamic_model = "nvidia/nemotron-3.5-lightning:free"
+                else:
+                    # The discovery call is an upstream HTTP request like any
+                    # other and must live inside the same request deadline.
+                    # It was the one unbounded await in the ladder (TASK-INF-008
+                    # drill: a hung discovery blew an 8s request budget past
+                    # 38s; in production the only bound was the adapter's own
+                    # 60s HTTP timeout). On timeout the rung fails typed and
+                    # the waterfall below still gets its reserved budget.
+                    remaining = (deadline - time.monotonic()) if deadline else 60.0
+                    if remaining <= 0:
+                        discovery_coro.close()
+                        raise ProviderTimeoutError(
+                            "Request deadline exceeded before OpenRouter model discovery.",
+                            provider="openrouter",
+                            model=request.model,
+                        )
+                    # When there is real budget left, discovery gets at most
+                    # half of it: the waterfall below is the ladder's actual
+                    # answer path and must not be starved by a metadata call
+                    # (the same reservation doctrine as PRIMARY_ATTEMPT_FRACTION
+                    # for primaries). With a sliver left, discovery may use it
+                    # all — the waterfall would have no usable time anyway.
+                    discovery_budget = remaining / 2 if remaining > 2.0 else remaining
+                    try:
+                        dynamic_model = await asyncio.wait_for(discovery_coro, timeout=discovery_budget)
+                    except (asyncio.TimeoutError, TimeoutError) as exc:
+                        raise ProviderTimeoutError(
+                            f"OpenRouter model discovery exceeded the remaining request "
+                            f"budget ({discovery_budget:.1f}s).",
+                            provider="openrouter",
+                            model=request.model,
+                        ) from exc
 
                 logger.info(
                     "GATEWAY FALLBACK: Routed to OpenRouter (Dynamic Model: %s) for capability '%s'",
@@ -665,6 +1314,7 @@ class ModelGateway:
                     max_tokens=request.max_tokens or 1024,
                     response_schema=request.response_schema,
                     extra_params=request.extra_params,
+                    deadline_monotonic=deadline,
                 )
 
                 openrouter_limiter = self.rate_limiters.get("openrouter")
@@ -684,6 +1334,17 @@ class ModelGateway:
                 finally:
                     openrouter_limiter.release()
 
+                if _is_empty_completion(resp):
+                    # Same rule as the primary path: a structural non-answer
+                    # fails this rung (the except below records it) and the
+                    # waterfall still gets its turn.
+                    raise TemporaryUnavailableError(
+                        "OpenRouter returned an empty completion "
+                        "(no candidates/choices in the upstream response).",
+                        provider="openrouter",
+                        model=dynamic_model,
+                    )
+
                 # Attach fallback provenance
                 if not resp.raw_response:
                     resp.raw_response = {}
@@ -697,6 +1358,8 @@ class ModelGateway:
                 }
 
                 self.health_tracker.record_success("openrouter", resp.latency_seconds)
+                _quota_record("openrouter", dynamic_model, openrouter_key, "success", resp)
+                _record_ladder_rung_outcome(request.model, dynamic_model, served=True)
                 return resp
 
             except Exception as fb_exc:
@@ -709,13 +1372,17 @@ class ModelGateway:
                     is_429=isinstance(typed_error, RateLimitError),
                     is_503=isinstance(typed_error, TemporaryUnavailableError),
                 )
+                _record_ladder_rung_outcome(request.model, dynamic_model, served=False)
+                _quota_record(
+                    "openrouter", dynamic_model or request.model, openrouter_key, _quota_outcome(typed_error)
+                )
                 if openrouter_key and typed_error.is_retryable() and openrouter_pool:
                     openrouter_pool.quarantine(openrouter_key, duration_seconds=60.0)
                 logger.error(
                     "OpenRouter dynamic fallback failed (%s)", type(typed_error).__name__
                 )
 
-        # 2. Deterministic Failover Waterfall: Groq -> Mistral -> OpenAI -> Gemini
+        # 2. Deterministic Failover Waterfall: Groq -> OpenRouter -> Gemini -> APInex (TASK-INF-030)
         remaining = (deadline - time.monotonic()) if deadline else 60.0
         if remaining > 0:
             waterfall_sequence = ProviderSwitchingPolicy.get_waterfall_sequence(failed_provider)
@@ -733,6 +1400,21 @@ class ModelGateway:
                 rem = (deadline - time.monotonic()) if deadline else 60.0
                 if rem <= 0:
                     break
+                # TASK-REL-047 guards, same as the primary gate in execute():
+                # an oversized prompt must not reach a Groq rung here either
+                # (the waterfall cycles back to Groq for non-Groq primaries),
+                # and a disabled NVIDIA rung is never attempted.
+                if sec_name == "groq" and groq_prompt_over_limit(request):
+                    logger.info(
+                        "GATEWAY FALLBACK: Skipping 'groq' — prompt over the %d-token guard (TASK-REL-047).",
+                        GROQ_PROMPT_TOKEN_LIMIT,
+                    )
+                    continue
+                if sec_name == "nvidia" and not nvidia_rung_enabled():
+                    logger.info(
+                        "GATEWAY FALLBACK: Skipping 'nvidia' — rung disabled by configuration (TASK-REL-047)."
+                    )
+                    continue
                 if not provider_has_credentials(sec_name):
                     logger.debug("GATEWAY FALLBACK: Skipping '%s' — no credentials configured.", sec_name)
                     continue
@@ -755,6 +1437,7 @@ class ModelGateway:
                         model=sec_model,
                         temperature=request.temperature,
                         max_tokens=request.max_tokens or 1024,
+                        deadline_monotonic=deadline,
                     )
                     acquire_timeout = (deadline - time.monotonic()) if deadline else 60.0
                     if acquire_timeout <= 0:
@@ -768,6 +1451,16 @@ class ModelGateway:
                     finally:
                         sec_limiter.release()
 
+                    if _is_empty_completion(resp):
+                        # Structural non-answer: fail this rung (the except
+                        # below logs it) and let the next rung try.
+                        raise TemporaryUnavailableError(
+                            f"Waterfall provider '{sec_name}' returned an empty completion "
+                            "(no candidates/choices in the upstream response).",
+                            provider=sec_name,
+                            model=sec_model,
+                        )
+
                     if not resp.raw_response:
                         resp.raw_response = {}
                     clean_reason = scrub_credentials(str(last_error)) if last_error else "primary_exhausted"
@@ -780,8 +1473,17 @@ class ModelGateway:
                         "fallback_reason": clean_reason,
                     }
                     self.health_tracker.record_success(sec_name, resp.latency_seconds)
+                    _quota_record(sec_name, sec_model, None, "success", resp)
+                    _record_ladder_rung_outcome(request.model, sec_model, served=True)
                     return resp
                 except Exception as sec_exc:
+                    _quota_record(
+                        sec_name,
+                        sec_model,
+                        None,
+                        _quota_outcome(normalize_provider_exception(sec_exc, provider=sec_name, model=sec_model)),
+                    )
+                    _record_ladder_rung_outcome(request.model, sec_model, served=False)
                     scrubbed_exc = scrub_credentials(str(sec_exc))
                     logger.warning(
                         "Waterfall fallback provider '%s' failed: %s", sec_name, scrubbed_exc
@@ -814,6 +1516,13 @@ class ModelGateway:
                 from app.providers.gateway_litellm import execute_via_litellm
 
                 litellm_resp = await asyncio.wait_for(execute_via_litellm(request), timeout=remaining)
+                if _is_empty_completion(litellm_resp):
+                    raise TemporaryUnavailableError(
+                        "LiteLLM transport returned an empty completion "
+                        "(no candidates/choices in the upstream response).",
+                        provider="litellm",
+                        model=request.model,
+                    )
                 if not litellm_resp.raw_response:
                     litellm_resp.raw_response = {}
                 litellm_resp.raw_response["fallback_provenance"] = {
@@ -825,8 +1534,10 @@ class ModelGateway:
                     "fallback_reason": scrub_credentials(str(last_error)) if last_error else "primary_exhausted",
                 }
                 self.health_tracker.record_success("litellm", litellm_resp.latency_seconds)
+                _quota_record("litellm", litellm_resp.model, None, "success", litellm_resp)
                 return litellm_resp
             except Exception as litellm_exc:
+                _quota_record("litellm", request.model, None, "error")
                 logger.error("LiteLLM fallback failed: %s", str(litellm_exc))
 
         # If all fallbacks failed, raise the original error
@@ -848,6 +1559,20 @@ class ModelGateway:
         """
         if not providers:
             raise GatewayError("No providers provided for speculative race.")
+        # TASK-REL-047: the Groq size guard applies to raced candidates too —
+        # racing an oversized prompt to Groq only buys a faster 413.
+        if "groq" in providers and groq_prompt_over_limit(request):
+            providers = [p for p in providers if p != "groq"]
+            logger.info(
+                "SPECULATIVE RACE: Removed 'groq' from candidates — prompt over the %d-token guard (TASK-REL-047).",
+                GROQ_PROMPT_TOKEN_LIMIT,
+            )
+            if not providers:
+                raise GatewayError(
+                    "All speculative race candidates were removed by the Groq prompt-size guard.",
+                    provider="groq",
+                    model=request.model,
+                )
         if len(providers) == 1:
             request.extra_params["timeout"] = timeout
             return await self.execute(providers[0], request, stage_name=stage_name)
@@ -888,6 +1613,21 @@ class ModelGateway:
             for d in done:
                 try:
                     winning_prov, winning_resp = d.result()
+                    if _is_empty_completion(winning_resp):
+                        # A racer that returns instantly with a structural
+                        # non-answer has not answered: keep the slower racers
+                        # running instead of crowning the empty response.
+                        logger.warning(
+                            "SPECULATIVE RACE: '%s' returned an empty completion; discarding it.",
+                            winning_prov,
+                        )
+                        if first_error is None:
+                            first_error = TemporaryUnavailableError(
+                                f"Provider '{winning_prov}' returned an empty completion "
+                                "(no candidates/choices in the upstream response).",
+                                provider=winning_prov,
+                            )
+                        continue
                     for p in pending:
                         p.cancel()
                     elapsed = time.monotonic() - start_time
@@ -937,6 +1677,41 @@ class ModelGateway:
         timeout_budget = _request_timeout_budget(request)
         deadline = time.monotonic() + timeout_budget
 
+        # TASK-IG2-INF-04: same compression stage as execute() — streaming
+        # spends the same free-tier quota, so it gets the same savings.
+        try:
+            from app.providers.token_compression import compress_provider_request
+
+            request = compress_provider_request(request)
+        except Exception:  # noqa: BLE001 - compression must never break serving
+            logger.warning("GATEWAY: Token compression failed; streaming the original prompt.")
+
+        # TASK-REL-047 guards (same rules as execute()): streaming has no
+        # ladder to escalate to, so a guarded provider is refused up front
+        # with the reason, instead of drawing a deterministic 413 (Groq) or
+        # 404 (disabled NVIDIA rung) from the provider.
+        if prov_name == "groq" and groq_prompt_over_limit(request):
+            raise GatewayError(
+                f"Prompt estimated at {estimate_prompt_tokens(request)} tokens exceeds the "
+                f"{GROQ_PROMPT_TOKEN_LIMIT}-token Groq guard; streaming via Groq was not attempted.",
+                provider=prov_name,
+                model=request.model,
+            )
+        if prov_name == "nvidia" and not nvidia_rung_enabled():
+            raise ProviderUnconfiguredError(
+                "Provider 'nvidia' is disabled by configuration "
+                "(INFERENCE_NVIDIA_RUNG_ENABLED is off; TASK-REL-047); streaming was not attempted.",
+                provider=prov_name,
+                model=request.model,
+            )
+        if prov_name == "bytez" and not bytez_rung_enabled():
+            raise ProviderUnconfiguredError(
+                "Provider 'bytez' is disabled by configuration "
+                "(INFERENCE_BYTEZ_RUNG_ENABLED is off; TASK-IG2-INF-01); streaming was not attempted.",
+                provider=prov_name,
+                model=request.model,
+            )
+
         if not provider_has_credentials(prov_name):
             raise ProviderUnconfiguredError(
                 f"Provider '{prov_name}' has no configured credential; streaming was not attempted.",
@@ -977,6 +1752,7 @@ class ModelGateway:
                     chunk = await asyncio.wait_for(iterator.__anext__(), timeout=remaining)
                 except StopAsyncIteration:
                     self.health_tracker.record_success(prov_name, time.perf_counter() - started)
+                    _quota_record(prov_name, request.model, current_key, "success")
                     return
                 yield chunk
         except asyncio.CancelledError:
@@ -996,6 +1772,7 @@ class ModelGateway:
                 is_503=True,
                 latency_seconds=time.perf_counter() - started,
             )
+            _quota_record(prov_name, request.model, current_key, "timeout")
             raise typed_error from exc
         except Exception as exc:
             typed_error = normalize_provider_exception(exc, provider=prov_name, model=request.model)
@@ -1006,6 +1783,7 @@ class ModelGateway:
                 is_503=isinstance(typed_error, TemporaryUnavailableError),
                 latency_seconds=time.perf_counter() - started,
             )
+            _quota_record(prov_name, request.model, current_key, _quota_outcome(typed_error))
             raise typed_error from exc
         finally:
             try:

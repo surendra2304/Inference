@@ -20,7 +20,7 @@ from app.core.config import settings
 from app.governance.tenant_manager import tenant_manager
 from app.main import app
 from app.providers.health import provider_health_tracker
-from tests.conftest import TEST_API_KEY
+from Inference.tests.conftest import TEST_API_KEY
 
 # Real paths (method, path template, body) that MUST refuse anonymous callers.
 PROTECTED = [

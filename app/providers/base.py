@@ -33,6 +33,16 @@ class ProviderRequest(BaseModel):
     max_tokens: int | None = Field(default=None, description="Max output tokens to generate")
     response_schema: dict[str, Any] | None = Field(default=None, description="Optional structured JSON schema")
     extra_params: dict[str, Any] = Field(default_factory=dict, description="Provider-specific tuning parameters")
+    deadline_monotonic: float | None = Field(
+        default=None,
+        description=(
+            "Monotonic-clock deadline of the governing gateway request (TASK-INF-010). ModelGateway "
+            "sets this on every call it paces; it is None for direct adapter calls. Adapters must not "
+            "add their own pacing sleeps to a deadline-governed call — the gateway already quarantines "
+            "keys and paces its retries, and an adapter-level sleep is paid again inside every "
+            "fallback rung of the ladder."
+        ),
+    )
 
     @field_validator("messages")
     @classmethod
@@ -80,9 +90,22 @@ class ProviderResponse(BaseModel):
     prompt_tokens: int | None = 0
     completion_tokens: int | None = 0
     total_tokens: int | None = 0
+    # Hidden reasoning/thinking tokens reported by the provider (e.g.
+    # Gemini's usageMetadata.thoughtsTokenCount); None when the provider
+    # does not report them. completion_tokens counts *visible* output
+    # only — a provider's total_tokens may include reasoning tokens, and
+    # until TASK-INF-009 the Gemini adapter never read this field, so
+    # the burn was invisible while it consumed callers' output budgets.
+    reasoning_tokens: int | None = None
     latency_seconds: float = 0.0
     finish_reason: str | None = "stop"
     raw_response: dict[str, Any] | None = None
+    # Tool calls routed by the needle fast path (TASK-INF-038): a list of
+    # OpenAI-shaped {"id", "type": "function", "function": {"name",
+    # "arguments"}} entries. None for ordinary completions; set only when
+    # finish_reason == "tool_calls". The gateway never executes tools — the
+    # caller executes them with its own executors.
+    tool_calls: list[dict[str, Any]] | None = None
 
 
 class BaseLLMProvider(ABC):
